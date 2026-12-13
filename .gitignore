@@ -1,6 +1,7 @@
 # python stuff
 *.pyc
-__pycache__/
+__pycache__
 
 # ytm config
 ytm_utility.toml
+ytm_test

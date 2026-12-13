@@ -2,13 +2,13 @@
 # Copy it to ytm_utility.toml next to the script (default path) or pass it with -c.
 # Relative paths are resolved against the folder of this file.
 
-# Login file created with: ytm_utility.py auth
+# Login file created with: ytm_utility.py --auth
 # Optional: without it only public and unlisted playlists can be read
 # (Liked and private playlists fail).
 # It grants access to your Google account: keep it outside music_dir, with mode 600.
 auth_file = "~/.config/ytm_utility/browser.json"
 
-# Destination folder for the audio files.
+# Destination folder for the audio files (sync, search and URL downloads).
 # Use a dedicated one: the script deletes the tracks it downloaded that are no longer in a playlist.
 music_dir = "~/Music/YouTube Music"
 
@@ -37,8 +37,8 @@ prefer_song_version = true
 # Extra yt-dlp arguments, on top of ~/.config/yt-dlp/config
 ytdlp_args = ["--sleep-interval", "2", "--max-sleep-interval", "6"]
 
-# One [[playlists]] section per playlist to track
-#   id       "LM" for Liked, otherwise the ID or URL (ytm_utility.py playlists lists them)
+# One [[playlists]] section per playlist to sync with -p (not needed by -s and -u)
+#   id       "LM" for Liked, otherwise the ID or URL (ytm_utility.py --list lists them)
 #   name     name of the .m3u8 file and of the folder in single_folder (default: the YouTube Music title)
 #   reverse  true = oldest track first (default: YouTube Music order)
 

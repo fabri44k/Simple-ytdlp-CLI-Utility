@@ -4,8 +4,17 @@
 # dependencies = ["ytmusicapi>=1.10", "mutagen>=1.47"]
 # ///
 """
-Sincronizza playlist di YouTube Music (compresi i "Mi piace") in una cartella locale di file
-audio taggati. Due organizzazioni (mode nella config):
+Scarica da YouTube Music file audio taggati in una cartella locale (music_dir nella config).
+Tre modalità:
+
+    -p, --playlist  sincronizza le playlist della config (compresi i "Mi piace")
+    -s, --search    cerca un brano, un album o una playlist e lo scarica
+    -u, --url       scarica il brano, l'album o la playlist di un URL
+
+I download di -s e -u sono una tantum: non entrano nello stato della sync, che quindi non li
+elimina mai; solo le playlist hanno un .m3u8. Il resto di questo testo descrive la sync.
+
+Sync: due organizzazioni (mode nella config):
 
     mode = "m3u8" (default)                       mode = "single_folder"
     music_dir/                                    music_dir/
@@ -39,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -56,7 +66,7 @@ except ImportError as e:
     sys.exit(f"Missing Python module '{e.name}': pip install --user ytmusicapi mutagen "
              f"(or run it with: uv run {Path(__file__).name})")
 
-SCRIPT_VERSION = "1.0"
+SCRIPT_VERSION = "2.0"
 
 # Colori solo su terminale: sotto cron l'output resta leggibile
 if sys.stdout.isatty():
@@ -93,6 +103,16 @@ SQUARE_CROP = "crop='min(iw,ih)':'min(iw,ih)'"       # copertine 16:9 dei videoc
 HTTP_TIMEOUT = 30
 
 PLAYLIST_ID_IN_URL = re.compile(r"[?&]list=([\w-]+)")
+VIDEO_ID_IN_URL = re.compile(r"(?:[?&]v=|youtu\.be/)([\w-]{11})")
+BROWSE_ID_IN_URL = re.compile(r"/browse/([\w-]+)")
+YOUTUBE_HOSTS = ("youtube.com", "youtu.be")
+ALBUM_BROWSE_PREFIX = "MPREb_"      # browseId degli album
+ALBUM_PLAYLIST_PREFIX = "OLAK5uy_"  # playlist audio di un album: l'URL che YouTube Music dà per gli album
+PLAYLIST_BROWSE_PREFIX = "VL"       # browseId delle playlist = "VL" + playlistId
+
+# (tipo, filtro di ricerca di ytmusicapi), nell'ordine del prompt di -s
+SEARCH_KINDS = (("song", "songs"), ("album", "albums"), ("playlist", "playlists"))
+SEARCH_LIMIT = 10
 PATH_SEPARATORS = re.compile(r"[/\\]")
 INVALID_FILENAME_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
 MAX_NAME_BYTES = 180  # margine sotto i 255 byte per nome dei filesystem comuni
@@ -193,14 +213,15 @@ def playlist_id(value: Any) -> str:
     return m.group(1) if (m := PLAYLIST_ID_IN_URL.search(text)) else text
 
 
-def parse_config(raw: dict[str, Any]) -> Config:
+def parse_config(raw: dict[str, Any], need_playlists: bool = True) -> Config:
     """
-    Valida la config per il comando sync, ValueError con un messaggio chiaro se qualcosa manca
+    Valida la config, ValueError con un messaggio chiaro se qualcosa manca.
+    Le sezioni [[playlists]] servono solo alla sync (-p), non a -s e -u
     """
     if not raw.get("music_dir"):
         raise ValueError("Config: 'music_dir' is required")
     entries = raw.get("playlists") or []
-    if not isinstance(entries, list) or not entries:
+    if not isinstance(entries, list) or (need_playlists and not entries):
         raise ValueError("Config: add at least one [[playlists]] section")
     playlists = []
     for entry in entries:
@@ -617,16 +638,17 @@ class FetchedPlaylist:
 Wanted = dict[str, tuple[dict[str, Any], FetchedPlaylist]]
 
 
-def open_ytmusic(auth_file: Path, anonymous_ok: bool = False) -> ytmusicapi.YTMusic:
+def open_ytmusic(auth_file: Path, anonymous_ok: bool = False, notify: bool = True) -> ytmusicapi.YTMusic:
     """
     Sessione con login se il file esiste; senza, anonima (se ammessa): si leggono solo
-    le playlist pubbliche e non in elenco
+    le playlist pubbliche e non in elenco. notify=False: niente avviso (ricerca e URL)
     """
     if auth_file.is_file():
         return ytmusicapi.YTMusic(str(auth_file))
     if not anonymous_ok:
-        raise RuntimeError(f"Auth file {auth_file} not found: create it with 'ytm_utility.py auth'")
-    warn(f"Auth file {auth_file} not found: no login, only public and unlisted playlists can be read")
+        raise RuntimeError(f"Auth file {auth_file} not found: create it with 'ytm_utility.py --auth'")
+    if notify:
+        warn(f"Auth file {auth_file} not found: no login, only public and unlisted playlists can be read")
     return ytmusicapi.YTMusic()
 
 
@@ -639,14 +661,14 @@ def fetch_playlists(yt: ytmusicapi.YTMusic, config: Config, state: State,
     fetched, failed = [], []
     for cfg in config.playlists:
         if cfg.id == LIKED_ID and not logged_in:
-            error(f"Playlist {LIKED_ID} (Liked): needs the login, create it with 'ytm_utility.py auth'")
+            error(f"Playlist {LIKED_ID} (Liked): needs the login, create it with 'ytm_utility.py --auth'")
             failed.append(cfg.id)
             continue
         try:
             data = yt.get_playlist(cfg.id, limit=None)
         except KeyError:  # ytmusicapi non trova il contenuto: playlist inesistente o non visibile
             hint = "private? it needs the login" if not logged_in else "deleted, or not visible to this account?"
-            error(f"Playlist {cfg.id}: not found ({hint}). Check the ID with 'ytm_utility.py playlists'")
+            error(f"Playlist {cfg.id}: not found ({hint}). Check the ID with 'ytm_utility.py --list'")
             failed.append(cfg.id)
             continue
         except Exception as e:
@@ -800,26 +822,35 @@ def add_track(item: dict[str, Any], playlist: FetchedPlaylist, metadata: Metadat
     if track.source_id != item["videoId"]:
         info(f"  using the album version {track.source_id}")
     # lo stesso brano è già presente tramite un altro videoId (es. videoclip e versione album)
-    if existing := owners.get(track_path(config, track, playlist, "").as_posix()):
+    stem = track_path(config, track, playlist, "")
+    if existing := owners.get(stem.as_posix()):
         info(f"  already present as {existing}")
         return existing
+    rel = save_track(track, stem, config, tmp)
+    owners[rel.with_suffix("").as_posix()] = rel.as_posix()
+    return rel.as_posix()
 
-    work = tmp / item["videoId"]
+
+def save_track(track: TrackInfo, stem: Path, config: Config, tmp: Path) -> Path:
+    """
+    Download, copertina e tag; sposta il file in music_dir/stem.ext e ritorna il percorso
+    relativo a music_dir (stem senza estensione: dipende dal formato scaricato)
+    """
+    work = tmp / track.source_id
     work.mkdir()
     try:
         audio = download_audio(track.source_id, work, config.ytdlp_args)
         cover = fetch_cover(track.cover_url, work) if track.cover_url else None
         TAGGERS[audio.suffix](audio, track, cover)
-        rel = track_path(config, track, playlist, audio.suffix)
+        rel = stem.with_name(f"{stem.name}{audio.suffix}")
         if (config.music_dir / rel).exists():  # file con lo stesso nome non gestito dallo script: non lo tocca
-            rel = rel.with_name(f"{rel.stem} [{track.source_id}]{rel.suffix}")
+            rel = stem.with_name(f"{stem.name} [{track.source_id}]{audio.suffix}")
         target = config.music_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         audio.replace(target)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    owners[rel.with_suffix("").as_posix()] = rel.as_posix()
-    return rel.as_posix()
+    return rel
 
 
 def download_new(yt: ytmusicapi.YTMusic, config: Config, state: State, wanted: Wanted,
@@ -854,6 +885,21 @@ def download_new(yt: ytmusicapi.YTMusic, config: Config, state: State, wanted: W
     return added, errors
 
 
+def m3u8_text(playlist: FetchedPlaylist, files: dict[str, str], music_dir: Path, path: Path) -> str:
+    """
+    Contenuto del .m3u8 in path, nell'ordine della playlist. files: videoId -> percorso relativo
+    a music_dir; i brani senza file (download fallito o dry run) vengono saltati
+    """
+    lines = ["#EXTM3U", f"#PLAYLIST:{playlist.name}"]
+    for item in playlist.tracks:
+        if (rel := files.get(item["videoId"])) is None:
+            continue
+        seconds = item.get("duration_seconds") or -1
+        lines.append(f"#EXTINF:{seconds},{', '.join(artist_names(item.get('artists')))} - {item.get('title')}")
+        lines.append(Path(os.path.relpath(music_dir / rel, path.parent)).as_posix())
+    return "\n".join(lines) + "\n"
+
+
 def write_playlists(config: Config, state: State, fetched: list[FetchedPlaylist], dry_run: bool) -> None:
     """
     Un .m3u8 per playlist con percorsi relativi, nell'ordine di YouTube Music.
@@ -863,18 +909,14 @@ def write_playlists(config: Config, state: State, fetched: list[FetchedPlaylist]
         pid = playlist.config.id
         rel_file = playlist_file(config, playlist)
         path = config.music_dir / rel_file
-        lines = ["#EXTM3U", f"#PLAYLIST:{playlist.name}"]
-        for item in playlist.tracks:
-            if (rel := state.tracks.get(track_key(config, pid, item["videoId"]))) is None:
-                continue  # download fallito o dry run
-            seconds = item.get("duration_seconds") or -1
-            lines.append(f"#EXTINF:{seconds},{', '.join(artist_names(item.get('artists')))} - {item.get('title')}")
-            lines.append(Path(os.path.relpath(config.music_dir / rel, path.parent)).as_posix())
+        files = {item["videoId"]: rel for item in playlist.tracks
+                 if (rel := state.tracks.get(track_key(config, pid, item["videoId"]))) is not None}
         if dry_run:
-            info(f"Would write {rel_file} ({(len(lines) - 2) // 2} of {len(playlist.tracks)} tracks already present)")
+            present = sum(item["videoId"] in files for item in playlist.tracks)
+            info(f"Would write {rel_file} ({present} of {len(playlist.tracks)} tracks already present)")
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(path, "\n".join(lines) + "\n")
+        write_atomic(path, m3u8_text(playlist, files, config.music_dir, path))
         old = state.playlists.get(pid, {}).get("file")
         if old and old != rel_file.as_posix():
             remove_file(config, old)
@@ -940,6 +982,249 @@ def sync(config: Config, dry_run: bool) -> int:
     return 1 if failed or errors else 0
 
 
+# ---------------------------------------------------------------- download singoli (-s, -u)
+
+@dataclass(frozen=True)
+class Target:
+    """
+    Cosa scaricare con -s o -u. item: il risultato di ricerca del brano, se c'è (evita una richiesta)
+    """
+    kind: str  # "song" (id = videoId), "album" (browseId) o "playlist" (playlistId)
+    id: str
+    item: dict[str, Any] | None = None
+
+
+def ask(prompt: str, required: bool = False) -> str:
+    """
+    Riga letta dal terminale (required: ripete la domanda finché è vuota); Ctrl-D equivale a Ctrl-C
+    """
+    try:
+        while not (answer := input(prompt).strip()) and required:
+            pass
+    except EOFError:
+        raise KeyboardInterrupt from None
+    return answer
+
+
+def choose(prompt: str, count: int) -> int:
+    """
+    Indice (da 0) di una scelta numerata da 1 a count; ENTER = la prima
+    """
+    while True:
+        answer = ask(f"{prompt} [1]: ")
+        if not answer:
+            return 0
+        if answer.isdigit() and 1 <= int(answer) <= count:
+            return int(answer) - 1
+        warn(f"Enter a number from 1 to {count}")
+
+
+def result_id(kind: str, result: dict[str, Any]) -> str | None:
+    match kind:
+        case "song":
+            return result.get("videoId")
+        case "album":
+            return result.get("browseId")
+        case _:
+            return (result.get("browseId") or "").removeprefix(PLAYLIST_BROWSE_PREFIX) or None
+
+
+def describe(kind: str, result: dict[str, Any]) -> str:
+    """
+    Riga di un risultato di ricerca: brano - artisti · album · durata, ecc.
+    """
+    artists = ", ".join(artist_names(result.get("artists")))
+    match kind:
+        case "song":
+            parts = [f"{result.get('title')} - {artists}", (result.get("album") or {}).get("name"), result.get("duration")]
+        case "album":
+            parts = [f"{result.get('title')} - {artists}", result.get("type"), result.get("year")]
+        case _:
+            count = f"{result['itemCount']} tracks" if result.get("itemCount") else None
+            parts = [result.get("title"), result.get("author"), count]
+    return " · ".join(str(p) for p in parts if p)
+
+
+def search_target(yt: ytmusicapi.YTMusic) -> Target:
+    """
+    Prompt di ricerca: tipo, testo, risultato da scaricare (ENTER = il primo)
+    """
+    kinds = "  ".join(f"{number}) {kind}" for number, (kind, _) in enumerate(SEARCH_KINDS, start=1))
+    kind, search_filter = SEARCH_KINDS[choose(f"Type: {kinds}", len(SEARCH_KINDS))]
+    query = ask("Search: ", required=True)
+    try:
+        results = yt.search(query, filter=search_filter, limit=SEARCH_LIMIT)
+    except Exception as e:
+        raise RuntimeError(f"Search failed: {short(e)}") from None
+    results = [r for r in results if result_id(kind, r)][:SEARCH_LIMIT]
+    if not results:
+        raise RuntimeError(f"No {kind} found for '{query}'")
+    for number, result in enumerate(results, start=1):
+        print(f"{number:>3}) {describe(kind, result)}")
+    result = results[choose("Download", len(results))]
+    return Target(kind, result_id(kind, result), result if kind == "song" else None)
+
+
+def url_target(yt: ytmusicapi.YTMusic, url: str) -> Target:
+    """
+    Brano, album o playlist dall'URL (YouTube Music, ma anche youtube.com e youtu.be).
+    watch?v=...&list=... è il brano: è l'URL che si copia mentre suona una playlist
+    """
+    if "://" not in url:
+        url = f"https://{url}"
+    host = urllib.parse.urlparse(url).hostname or ""
+    if not any(host == h or host.endswith(f".{h}") for h in YOUTUBE_HOSTS):
+        raise RuntimeError(f"Not a YouTube Music URL: {url}")
+    if m := VIDEO_ID_IN_URL.search(url):
+        return Target("song", m.group(1))
+    if m := BROWSE_ID_IN_URL.search(url):
+        browse_id = m.group(1)
+        if browse_id.startswith(ALBUM_BROWSE_PREFIX):
+            return Target("album", browse_id)
+        if browse_id.startswith(PLAYLIST_BROWSE_PREFIX):
+            return Target("playlist", browse_id.removeprefix(PLAYLIST_BROWSE_PREFIX))
+    if m := PLAYLIST_ID_IN_URL.search(url):
+        list_id = m.group(1)
+        if not list_id.startswith(ALBUM_PLAYLIST_PREFIX):
+            return Target("playlist", list_id)
+        try:
+            browse_id = yt.get_album_browse_id(list_id)
+        except Exception as e:
+            raise RuntimeError(f"Album {list_id}: {short(e)}") from None
+        if not browse_id:
+            raise RuntimeError(f"Album {list_id} not found")
+        return Target("album", browse_id)
+    raise RuntimeError(f"Unsupported URL, expected a track, album or playlist: {url}")
+
+
+def song_item(yt: ytmusicapi.YTMusic, video_id: str) -> dict[str, Any]:
+    """
+    Dati del brano da un videoId (titolo, artisti, album), come quelli di una playlist
+    """
+    try:
+        tracks = yt.get_watch_playlist(videoId=video_id, limit=1).get("tracks") or []
+    except Exception as e:
+        raise RuntimeError(f"Track {video_id}: {short(e)}") from None
+    # per un video non disponibile YouTube Music risponde con un altro brano
+    if not tracks or tracks[0].get("videoId") != video_id:
+        raise RuntimeError(f"Track {video_id} not found or unavailable")
+    return tracks[0]
+
+
+def album_items(yt: ytmusicapi.YTMusic, metadata: Metadata, browse_id: str) -> list[dict[str, Any]]:
+    """
+    Brani dell'album. get_album dà spesso gli id dei videoclip: la playlist audio dell'album
+    ha le versioni brano nello stesso ordine, che sostituiscono quegli id anche nell'album in
+    cache (così track_info trova il numero di traccia)
+    """
+    album = metadata.album(browse_id)
+    if album is None:
+        raise RuntimeError(f"Album {browse_id} not found")
+    tracks = album.get("tracks") or []
+    if metadata.prefer_song_version and album.get("audioPlaylistId"):
+        try:
+            songs = [t for t in yt.get_playlist(album["audioPlaylistId"], limit=None).get("tracks") or [] if t]
+        except Exception as e:
+            warn(f"Album audio playlist unavailable, using the album track list: {short(e)}")
+            songs = []
+        if len(songs) == len(tracks):
+            for track, song in zip(tracks, songs):
+                if song.get("videoId"):
+                    track["videoId"] = song["videoId"]
+    info(f"Album {album.get('title')} - {', '.join(artist_names(album.get('artists')))}: {len(tracks)} tracks")
+    ref = {"name": album.get("title"), "id": browse_id}
+    return [{**t, "album": ref} for t in tracks if t.get("videoId") and t.get("isAvailable", True)]
+
+
+def single_playlist(yt: ytmusicapi.YTMusic, config: Config, pid: str) -> FetchedPlaylist:
+    """
+    Playlist da scaricare una tantum; rifiuta quelle gestite dalla sync, e prende un altro nome
+    se il .m3u8 (o la cartella) di una playlist sincronizzata ha già lo stesso
+    """
+    state = load_state(config.music_dir)
+    if pid in state.playlists or pid in {p.id for p in config.playlists}:
+        raise RuntimeError(f"Playlist {pid} is in the config: sync it with 'ytm_utility.py -p'")
+    try:
+        data = yt.get_playlist(pid, limit=None)
+    except KeyError:  # ytmusicapi non trova il contenuto: playlist inesistente o non visibile
+        raise RuntimeError(f"Playlist {pid} not found (private? it needs the login)") from None
+    except Exception as e:
+        raise RuntimeError(f"Playlist {pid}: {short(e)}") from None
+    items = [t for t in data.get("tracks") or [] if t]
+    tracks = [t for t in items if t.get("videoId") and t.get("isAvailable", True)]
+    title = data.get("title") or pid
+    unavailable = f", {len(items) - len(tracks)} unavailable skipped" if len(items) > len(tracks) else ""
+    info(f"Playlist {title}: {len(tracks)} tracks{unavailable}")
+    playlist = FetchedPlaylist(PlaylistConfig(pid), title, tracks, clean_name(title, pid))
+    synced = {Path(entry["file"]).stem.casefold() for entry in state.playlists.values() if entry.get("file")}
+    if playlist.name.casefold() in synced:
+        playlist.name = f"{playlist.name} ({pid})"
+    return playlist
+
+
+def existing_file(config: Config, stem: Path) -> str | None:
+    """
+    File già presente in music_dir con questo percorso senza estensione, in un formato supportato
+    """
+    for suffix in TAGGERS:
+        rel = stem.with_name(f"{stem.name}{suffix}")
+        if (config.music_dir / rel).is_file():
+            return rel.as_posix()
+    return None
+
+
+def download_target(yt: ytmusicapi.YTMusic, config: Config, target: Target) -> int:
+    """
+    Scarica brano, album o playlist in music_dir senza registrarli nello stato: la sync non li
+    elimina mai. Brani e album vanno in Artista/Album/NN - Titolo, le playlist seguono mode e
+    hanno un .m3u8. Un file già presente con lo stesso nome viene riusato, non riscaricato
+    """
+    config.music_dir.mkdir(parents=True, exist_ok=True)
+    with single_instance(config.music_dir):
+        metadata = Metadata(yt, config.lyrics, config.prefer_song_version)
+        playlist = None
+        match target.kind:
+            case "song":
+                items = [target.item or song_item(yt, target.id)]
+            case "album":
+                items = album_items(yt, metadata, target.id)
+            case _:
+                playlist = single_playlist(yt, config, target.id)
+                items = playlist.tracks
+
+        files: dict[str, str] = {}
+        added = present = errors = 0
+        with temp_dir(config.music_dir) as tmp:
+            for number, item in enumerate(items, start=1):
+                info(f"[{number}/{len(items)}] {', '.join(artist_names(item.get('artists')))} - {item.get('title')}")
+                try:
+                    track = metadata.track_info(item)
+                    if track.source_id != item["videoId"]:
+                        info(f"  using the album version {track.source_id}")
+                    stem = track_path(config, track, playlist, "") if playlist else library_path(track, "")
+                    if existing := existing_file(config, stem):
+                        info(f"  already present as {existing}")
+                        files[item["videoId"]] = existing
+                        present += 1
+                        continue
+                    files[item["videoId"]] = save_track(track, stem, config, tmp).as_posix()
+                    added += 1
+                except Exception as e:  # un brano che fallisce non ferma gli altri
+                    error(f"  failed: {short(e)}")
+                    errors += 1
+
+        if playlist:
+            rel_file = playlist_file(config, playlist)
+            path = config.music_dir / rel_file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(path, m3u8_text(playlist, files, config.music_dir, path))
+            info(f"Wrote {rel_file}")
+
+    color = GREEN if not errors else RED
+    info(f"{color}Done: {added} downloaded, {present} already present, {errors} errors{RESET}")
+    return 1 if errors else 0
+
+
 # ---------------------------------------------------------------- altri comandi
 
 def create_auth(auth_file: Path) -> int:
@@ -973,26 +1258,46 @@ def list_playlists(auth_file: Path) -> int:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="ytm_utility",
-        description="Sync YouTube Music playlists (Liked included) to a local folder of tagged audio files.",
-        epilog="commands: sync (default) = download new tracks, write .m3u8, delete removed tracks; "
-               "playlists = list your playlists with their IDs; auth = create the login file")
-    parser.add_argument("command", nargs="?", default="sync", choices=("sync", "playlists", "auth"))
+        description="Download tagged audio files from YouTube Music to the music_dir of the config: "
+                    "sync your playlists, or download a single track, album or playlist.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("-p", "--playlist", dest="mode", action="store_const", const="playlist",
+                       help="sync the playlists of the config: download new tracks, write .m3u8, "
+                            "delete removed tracks")
+    modes.add_argument("-s", "--search", dest="mode", action="store_const", const="search",
+                       help="search a track, album or playlist and download it")
+    modes.add_argument("-u", "--url", dest="mode", action="store_const", const="url",
+                       help="download the track, album or playlist of a YouTube Music URL")
+    modes.add_argument("--list", dest="mode", action="store_const", const="list",
+                       help="list your library playlists with their IDs")
+    modes.add_argument("--auth", dest="mode", action="store_const", const="auth",
+                       help="create the login file")
     parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG,
                         help=f"TOML config file (default: {DEFAULT_CONFIG})")
     parser.add_argument("-n", "--dry-run", action="store_true",
-                        help="show what sync would download and delete, without changing anything")
+                        help="with -p: show what would be downloaded and deleted, without changing anything")
     parser.add_argument("-V", "--version", action="version", version=SCRIPT_VERSION)
     args = parser.parse_args(argv)
+    if args.mode is None:
+        parser.print_help()
+        return 0
+    if args.dry_run and args.mode != "playlist":
+        parser.error("-n/--dry-run works only with -p/--playlist")
 
     try:
-        raw = read_config(expand(args.config), required=args.command == "sync")
-        match args.command:
+        raw = read_config(expand(args.config), required=args.mode in ("playlist", "search", "url"))
+        match args.mode:
             case "auth":
                 return create_auth(auth_path(raw))
-            case "playlists":
+            case "list":
                 return list_playlists(auth_path(raw))
-            case _:
+            case "playlist":
                 return sync(parse_config(raw), args.dry_run)
+            case _:
+                config = parse_config(raw, need_playlists=False)
+                yt = open_ytmusic(config.auth_file, anonymous_ok=True, notify=False)
+                target = search_target(yt) if args.mode == "search" else url_target(yt, ask("URL: ", required=True))
+                return download_target(yt, config, target)
     except KeyboardInterrupt:
         error("\nInterrupted")
         return 130

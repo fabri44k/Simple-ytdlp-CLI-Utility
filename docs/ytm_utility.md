@@ -1,12 +1,13 @@
 # ytm_utility.py
 
-Syncs one or more YouTube Music playlists, Liked included, to a local folder of fully tagged
-audio files. Every run:
+Downloads fully tagged audio files from YouTube Music (title, artists, album, track number,
+year, cover and lyrics) to the `music_dir` of the config. Three modes:
 
-1. reads the playlists listed in the config;
-2. downloads the new tracks with title, artists, album, track number, year, cover and lyrics;
-3. writes one `.m3u8` per playlist, in the YouTube Music order;
-4. deletes the tracks that are no longer in any tracked playlist.
+- **`-p`, `--playlist`**: syncs the playlists listed in the config, Liked included. Every run
+  downloads the new tracks, writes one `.m3u8` per playlist in the YouTube Music order, and
+  deletes the tracks that are no longer in any tracked playlist.
+- **`-s`, `--search`**: searches a track, album or playlist and downloads it.
+- **`-u`, `--url`**: downloads the track, album or playlist of a YouTube Music URL.
 
 The audio is the stream YouTube serves, Opus (`.opus`) or AAC (`.m4a`), extracted as is with no
 re-encoding. YouTube Premium is not required.
@@ -22,31 +23,37 @@ re-encoding. YouTube Premium is not required.
 
 ```sh
 cp ytm_utility.example.toml ytm_utility.toml   # then edit music_dir and [[playlists]]
-./ytm_utility.py auth                          # create the login file (optional)
-./ytm_utility.py playlists                     # list your playlists with their IDs
-./ytm_utility.py -n                            # dry run: show what would happen
-./ytm_utility.py                               # sync
+./ytm_utility.py --auth                        # create the login file (optional)
+./ytm_utility.py --list                        # list your playlists with their IDs
+./ytm_utility.py -p -n                         # sync dry run: show what would happen
+./ytm_utility.py -p                            # sync
+./ytm_utility.py -s                            # search and download
+./ytm_utility.py -u                            # download from a URL
 ```
 
 ```
-ytm_utility.py [sync|playlists|auth] [-c CONFIG] [-n] [-V]
+ytm_utility.py [-p | -s | -u | --list | --auth] [-c CONFIG] [-n] [-V]
 ```
 
-| Command / option | |
+| Option | |
 |---|---|
-| `sync` (default) | download new tracks, write the `.m3u8` files, delete removed tracks |
-| `playlists` | list your library playlists with ID and track count (login required) |
-| `auth` | create the login file |
+| `-p`, `--playlist` | sync: download new tracks, write the `.m3u8` files, delete removed tracks |
+| `-s`, `--search` | search a track, album or playlist and download it |
+| `-u`, `--url` | download a track, album or playlist from a URL |
+| `--list` | list your library playlists with ID and track count (login required) |
+| `--auth` | create the login file |
 | `-c`, `--config` | TOML config file; default `ytm_utility.toml` next to the script |
-| `-n`, `--dry-run` | show what would be downloaded and deleted, without changing anything |
+| `-n`, `--dry-run` | with `-p`: show what would be downloaded and deleted, without changing anything |
 | `-V`, `--version` | show the version |
+
+Without options the help is shown.
 
 Exit codes: `0` success, `1` a track or playlist failed, `130` interrupted with Ctrl-C.
 
 ## Login
 
 The login is only used to read playlists; yt-dlp downloads stay anonymous unless you add
-arguments such as `--cookies` to `ytdlp_args`. `auth` asks for the request headers of a logged-in
+arguments such as `--cookies` to `ytdlp_args`. `--auth` asks for the request headers of a logged-in
 browser session:
 
 1. open https://music.youtube.com, logged in;
@@ -57,13 +64,42 @@ browser session:
 5. paste them in the terminal and press Ctrl-D on an empty line.
 
 The file is saved to `auth_file` with mode 600 and stays valid until you log out of that browser
-session; when it expires, run `auth` again.
+session; when it expires, run `--auth` again.
 
 > **The login file grants access to your Google account.** Keep it out of the repo and of
 > `music_dir`, and never share it.
 
-Without a login file, `sync` prints a warning and continues anonymously: public and unlisted
-playlists sync normally, while `LM` (Liked) and private playlists fail.
+Without a login file, the script continues anonymously (`-p` prints a warning): public and
+unlisted playlists work normally, while `LM` (Liked) and private playlists fail. Search works
+without login.
+
+## Search and URL downloads (`-s`, `-u`)
+
+Both are one-off downloads into `music_dir`, driven by a prompt:
+
+- **`-s`** asks for the type (1 track, 2 album, 3 playlist; ENTER = track), the search text, then
+  shows the first 10 results: type a number, or press ENTER for the first one.
+- **`-u`** asks for a URL. `watch?v=…` is a track (even with `&list=…`, as copied while a playlist
+  plays), `playlist?list=OLAK5uy_…` and `browse/MPREb_…` are albums, any other `list=…` is a
+  playlist. `youtube.com` and `youtu.be` links work too.
+
+Files are named like the sync ones, with the same tags:
+
+| What | Where | `.m3u8` |
+|---|---|---|
+| track, album | `Artist/Album/NN - Title.ext` | no |
+| playlist | according to `mode`, like a synced playlist | yes |
+
+For albums the script downloads the song version of each track (YouTube Music often lists the
+music videos), keeping the album's track numbers.
+
+These downloads are **not tracked by the sync**: `-p` never deletes them. A file already in
+`music_dir` with the same name is reused instead of downloaded again. Things to know:
+
+- a playlist listed in the config is refused: sync it with `-p`;
+- a track reused from a synced playlist is still deleted by `-p` when it leaves that playlist;
+- if a track downloaded with `-s`/`-u` later enters a synced playlist, the sync downloads its own
+  copy with a `[videoId]` suffix.
 
 ## Configuration
 
@@ -175,8 +211,8 @@ everything again and the old files must be cleaned up by hand.
 
 | Symptom | Likely cause |
 |---|---|
-| `Auth file ... not found` | no login: run `./ytm_utility.py auth` if you need Liked or private playlists |
-| 401/403 errors on playlists, or "returned no tracks" | expired login: run `auth` again |
+| `Auth file ... not found` | no login: run `./ytm_utility.py --auth` if you need Liked or private playlists |
+| 401/403 errors on playlists, or "returned no tracks" | expired login: run `--auth` again |
 | downloads failing with yt-dlp errors | update yt-dlp |
 | `HTTP Error 429` | too many requests: raise the intervals in `ytdlp_args` and retry later |
 | track with music video metadata | the album version does not exist or was not found with certainty |

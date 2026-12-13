@@ -126,17 +126,23 @@ python3 ytdlp_utility.py --sub
 You will be asked whether to use cookies (from Firefox) and for the subtitle languages (e.g. `it,en`). Cookies are recommended for auto-translated subtitles, which YouTube often blocks with `HTTP 429` otherwise. If one language fails, the others are still downloaded. Manual subtitles are preferred, auto-generated ones are used as fallback.
 Pressing ENTER downloads all manual subtitles plus the auto-generated captions in the video's original language. All files are saved in SRT format.
 
-## YouTube Music sync (`ytm_utility.py`)
+## YouTube Music downloader (`ytm_utility.py`)
 
-A separate, non-interactive script that syncs YouTube Music playlists (Liked included) to a local folder of tagged audio files (Opus or AAC, no re-encoding), with cover, lyrics and one `.m3u8` per playlist. Later runs only download new tracks and delete the removed ones, so it can run from cron.
+A separate script that downloads tagged audio files from YouTube Music (Opus or AAC, no re-encoding), with album, track number, cover and lyrics. It has three modes:
+
+- `-p` syncs the playlists listed in the config (Liked included), with one `.m3u8` per playlist: later runs only download new tracks and delete the removed ones, so it can run from cron;
+- `-s` searches a track, album or playlist and downloads it;
+- `-u` downloads a track, album or playlist from a YouTube Music URL.
 
 It needs Python 3.11+ and two packages (`pip install --user ytmusicapi mutagen`, or run it with `uv run ytm_utility.py`), plus `yt-dlp` and `ffmpeg` in your `PATH`.
 
 ```bash
 cp ytm_utility.example.toml ytm_utility.toml   # set music_dir and the playlists
-./ytm_utility.py auth                          # optional login, needed for Liked and private playlists
-./ytm_utility.py -n                            # dry run
-./ytm_utility.py                               # sync
+./ytm_utility.py --auth                        # optional login, needed for Liked and private playlists
+./ytm_utility.py -p -n                         # sync dry run
+./ytm_utility.py -p                            # sync
+./ytm_utility.py -s                            # search and download
+./ytm_utility.py -u                            # download from a URL
 ```
 
 See [docs/ytm_utility.md](./docs/ytm_utility.md) for login, configuration, layouts and behavior.
