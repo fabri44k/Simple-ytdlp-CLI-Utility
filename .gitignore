@@ -5,3 +5,4 @@ __pycache__
 # ytm config
 ytm_utility.toml
 ytm_test
+browser.json
