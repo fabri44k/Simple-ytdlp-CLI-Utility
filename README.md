@@ -35,7 +35,7 @@ Learn more about `yt-dlp` at [yt-dlp GitHub](https://github.com/yt-dlp/yt-dlp).
 
 ## Requirements
 
-- `Python` 3.10 or newer, standard library only: no Python packages to install.
+- `Python` 3.10 or newer, standard library only: no Python packages to install (`ytm_utility.py` has its own requirements, see below).
 - `yt-dlp` available in your `PATH`, installed in any way (standalone binary, pipx, package manager). Remember to always use the latest version.
 - `FFmpeg` (including `ffprobe`) available in your `PATH`.
 
@@ -125,3 +125,22 @@ python3 ytdlp_utility.py --sub
 
 You will be asked whether to use cookies (from Firefox) and for the subtitle languages (e.g. `it,en`). Cookies are recommended for auto-translated subtitles, which YouTube often blocks with `HTTP 429` otherwise. If one language fails, the others are still downloaded. Manual subtitles are preferred, auto-generated ones are used as fallback.
 Pressing ENTER downloads all manual subtitles plus the auto-generated captions in the video's original language. All files are saved in SRT format.
+
+## YouTube Music sync (`ytm_utility.py`)
+
+A separate, non-interactive script that syncs YouTube Music playlists (Liked included) to a local folder of tagged audio files (Opus or AAC, no re-encoding), with cover, lyrics and one `.m3u8` per playlist. Later runs only download new tracks and delete the removed ones, so it can run from cron.
+
+It needs Python 3.11+ and two packages (`pip install --user ytmusicapi mutagen`, or run it with `uv run ytm_utility.py`), plus `yt-dlp` and `ffmpeg` in your `PATH`.
+
+```bash
+cp ytm_utility.example.toml ytm_utility.toml   # set music_dir and the playlists
+./ytm_utility.py auth                          # optional login, needed for Liked and private playlists
+./ytm_utility.py -n                            # dry run
+./ytm_utility.py                               # sync
+```
+
+See [docs/ytm_utility.md](./docs/ytm_utility.md) for login, configuration, layouts and behavior.
+
+## AI disclaimer
+
+The core of this project (`ytdlp_utility.py`) was originally written in C++ and later converted to Python with the help of an AI coding agent. Later commits, including `ytm_utility.py`, were made with the help of AI.

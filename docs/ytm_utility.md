@@ -1,0 +1,185 @@
+# ytm_utility.py
+
+Syncs one or more YouTube Music playlists, Liked included, to a local folder of fully tagged
+audio files. Every run:
+
+1. reads the playlists listed in the config;
+2. downloads the new tracks with title, artists, album, track number, year, cover and lyrics;
+3. writes one `.m3u8` per playlist, in the YouTube Music order;
+4. deletes the tracks that are no longer in any tracked playlist.
+
+The audio is the stream YouTube serves, Opus (`.opus`) or AAC (`.m4a`), extracted as is with no
+re-encoding. YouTube Premium is not required.
+
+## Requirements
+
+- Python 3.11+ (for `tomllib`).
+- `ytmusicapi` and `mutagen`: `pip install --user ytmusicapi mutagen`, or run the script with
+  `uv run ytm_utility.py`, which reads the dependencies from the script header.
+- `yt-dlp` and `ffmpeg` in your `PATH`. Keep yt-dlp up to date.
+
+## Quick start
+
+```sh
+cp ytm_utility.example.toml ytm_utility.toml   # then edit music_dir and [[playlists]]
+./ytm_utility.py auth                          # create the login file (optional)
+./ytm_utility.py playlists                     # list your playlists with their IDs
+./ytm_utility.py -n                            # dry run: show what would happen
+./ytm_utility.py                               # sync
+```
+
+```
+ytm_utility.py [sync|playlists|auth] [-c CONFIG] [-n] [-V]
+```
+
+| Command / option | |
+|---|---|
+| `sync` (default) | download new tracks, write the `.m3u8` files, delete removed tracks |
+| `playlists` | list your library playlists with ID and track count (login required) |
+| `auth` | create the login file |
+| `-c`, `--config` | TOML config file; default `ytm_utility.toml` next to the script |
+| `-n`, `--dry-run` | show what would be downloaded and deleted, without changing anything |
+| `-V`, `--version` | show the version |
+
+Exit codes: `0` success, `1` a track or playlist failed, `130` interrupted with Ctrl-C.
+
+## Login
+
+The login is only used to read playlists; yt-dlp downloads stay anonymous unless you add
+arguments such as `--cookies` to `ytdlp_args`. `auth` asks for the request headers of a logged-in
+browser session:
+
+1. open https://music.youtube.com, logged in;
+2. open the developer tools (F12) > **Network** tab, filter by `browse`;
+3. click **Library**: a POST request to `browse` appears;
+4. copy its request headers (Firefox: right click > Copy Value > Copy Request Headers;
+   Chrome: Headers > Request Headers, select all);
+5. paste them in the terminal and press Ctrl-D on an empty line.
+
+The file is saved to `auth_file` with mode 600 and stays valid until you log out of that browser
+session; when it expires, run `auth` again.
+
+> **The login file grants access to your Google account.** Keep it out of the repo and of
+> `music_dir`, and never share it.
+
+Without a login file, `sync` prints a warning and continues anonymously: public and unlisted
+playlists sync normally, while `LM` (Liked) and private playlists fail.
+
+## Configuration
+
+`ytm_utility.example.toml` documents every key. Relative paths are resolved against the config
+folder, and `~` is expanded.
+
+| Key | Default | |
+|---|---|---|
+| `auth_file` | `~/.config/ytm_utility/browser.json` | login file; if missing, no login |
+| `music_dir` | — (required) | destination folder; use a dedicated one |
+| `mode` | `"m3u8"` | file layout, see below |
+| `playlists_subdir` | `"Playlists"` | where the `.m3u8` files go (`m3u8` mode only) |
+| `delete_removed` | `true` | delete tracks that are no longer in any playlist |
+| `lyrics` | `true` | embed lyrics when YouTube Music has them |
+| `prefer_song_version` | `true` | for a music video, download the linked album version |
+| `ytdlp_args` | `["--sleep-interval", "2", "--max-sleep-interval", "6"]` | extra yt-dlp arguments |
+
+Each tracked playlist is a `[[playlists]]` section:
+
+```toml
+[[playlists]]
+id = "LM"              # "LM" = Liked; otherwise the ID or URL
+name = "Liked"         # optional: .m3u8 and folder name (default: YouTube Music title)
+reverse = false        # optional: true = oldest track first
+```
+
+Public playlists of other users work too.
+
+## Layouts (`mode`)
+
+**`m3u8`**: a single library. Each track is stored once, even if it is in several playlists;
+the `.m3u8` files reference it with relative paths. Best for players that index by artist and
+album and import `.m3u8` playlists.
+
+```
+music_dir/
+├── Artist/Album/01 - Title.opus
+└── Playlists/
+    ├── Liked.m3u8
+    └── Workout.m3u8
+```
+
+**`single_folder`**: one self-contained folder per playlist, easy to copy to a USB stick or a
+phone. A track in several playlists appears in each folder as a hard link (no extra space,
+no second download), or as a copy if the filesystem does not support hard links. Renaming a
+playlist renames its folder.
+
+```
+music_dir/
+├── Liked/
+│   ├── Liked.m3u8
+│   └── Artist - Title.opus
+└── Workout/
+    ├── Workout.m3u8
+    └── Artist - Title.opus      ← same track as in Liked (hard link)
+```
+
+Changing `mode` on the same `music_dir` downloads everything again in the new layout, then
+deletes the old files.
+
+## Behavior
+
+- **Incremental**: each track is downloaded once; the state is saved after every track, so an
+  interrupted sync keeps the work already done.
+- **Removed tracks** are deleted permanently (no trash). With `delete_removed = false` they stay
+  on disk but leave the `.m3u8` files. Only files downloaded by the script are ever touched; if
+  a file with the same name already exists, the new one gets a `[videoId]` suffix.
+- **Safety**: if any playlist cannot be read (network, expired login), nothing is deleted in that
+  sync. A playlist that suddenly returns no tracks is treated as an error, since it is usually an
+  expired login. Use `-n` before big changes.
+- **Files deleted by hand** are downloaded again; remove the track from the playlist instead.
+- **Playlists removed from the config** lose their `.m3u8` and, with `delete_removed`, the tracks
+  not used by other playlists.
+- **Unavailable tracks** are skipped and reported in the playlist summary.
+- **One instance at a time**: a lock prevents two syncs on the same `music_dir`.
+
+## Metadata
+
+| Tag | Source |
+|---|---|
+| title, artists | track |
+| album, album artist, track number / total, year | album page |
+| cover | album cover at 1200×1200, cropped square; the thumbnail otherwise |
+| lyrics | YouTube Music (`lyrics = true`) |
+| comment | track URL on music.youtube.com |
+
+`.opus` files use Vorbis comments (cover in `METADATA_BLOCK_PICTURE`), `.m4a` files standard MP4
+tags.
+
+**Music videos.** A playlist entry is often a music video, with no album and a title like
+`Artist - Title (Official Video)`. With `prefer_song_version = true` the script uses the album
+version YouTube Music links to it (the song/video switch in the app), or searches for it by title
+and artist. A search result is accepted only with the same title, at least one shared artist and
+a duration within 15 seconds; otherwise the video metadata are kept. If both the video and the
+album version are in your playlists, only one file is saved.
+
+## Files in `music_dir`
+
+| File | |
+|---|---|
+| `.ytm_utility_state.json` | maps tracks to files; do not edit it |
+| `.ytm_utility.lock` | lock of the running instance |
+| `.ytm_utility_tmp_*` | temporary download folder, removed at the end |
+
+Deleting the state file makes the script forget which files it owns: the next sync downloads
+everything again and the old files must be cleaned up by hand.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `Auth file ... not found` | no login: run `./ytm_utility.py auth` if you need Liked or private playlists |
+| 401/403 errors on playlists, or "returned no tracks" | expired login: run `auth` again |
+| downloads failing with yt-dlp errors | update yt-dlp |
+| `HTTP Error 429` | too many requests: raise the intervals in `ytdlp_args` and retry later |
+| track with music video metadata | the album version does not exist or was not found with certainty |
+
+yt-dlp also reads `~/.config/yt-dlp/config`, so any option set there (e.g. for the PO token)
+applies to this script as well.

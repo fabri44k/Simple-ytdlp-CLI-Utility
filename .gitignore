@@ -1,0 +1,6 @@
+# python stuff
+*.pyc
+__pycache__/
+
+# ytm config
+ytm_utility.toml

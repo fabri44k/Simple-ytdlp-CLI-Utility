@@ -1,0 +1,50 @@
+# ytm_utility.py configuration
+# Copy it to ytm_utility.toml next to the script (default path) or pass it with -c.
+# Relative paths are resolved against the folder of this file.
+
+# Login file created with: ytm_utility.py auth
+# Optional: without it only public and unlisted playlists can be read
+# (Liked and private playlists fail).
+# It grants access to your Google account: keep it outside music_dir, with mode 600.
+auth_file = "~/.config/ytm_utility/browser.json"
+
+# Destination folder for the audio files.
+# Use a dedicated one: the script deletes the tracks it downloaded that are no longer in a playlist.
+music_dir = "~/Music/YouTube Music"
+
+# File layout
+#   "m3u8"           single library Artist/Album/NN - Title.opus, each track stored once,
+#                    plus one .m3u8 per playlist in playlists_subdir
+#   "single_folder"  one self-contained folder per playlist: Playlist/Artist - Title.opus plus
+#                    Playlist/Playlist.m3u8 for the order. A track in several playlists is a file
+#                    in each folder (hard links: no extra space on the same disk)
+# When mode changes, the old layout's files are deleted (after the new ones are downloaded).
+mode = "m3u8"
+
+# Subfolder of music_dir for the .m3u8 files (mode = "m3u8" only)
+playlists_subdir = "Playlists"
+
+# Delete the tracks that are no longer in any tracked playlist
+delete_removed = true
+
+# Embed song lyrics in the tags (when YouTube Music has them)
+lyrics = true
+
+# If a playlist entry is a music video, download the linked album version
+# (clean audio, album, track number, square cover)
+prefer_song_version = true
+
+# Extra yt-dlp arguments, on top of ~/.config/yt-dlp/config
+ytdlp_args = ["--sleep-interval", "2", "--max-sleep-interval", "6"]
+
+# One [[playlists]] section per playlist to track
+#   id       "LM" for Liked, otherwise the ID or URL (ytm_utility.py playlists lists them)
+#   name     name of the .m3u8 file and of the folder in single_folder (default: the YouTube Music title)
+#   reverse  true = oldest track first (default: YouTube Music order)
+
+[[playlists]]
+id = "LM"
+name = "Liked"
+
+# [[playlists]]
+# id = "PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
