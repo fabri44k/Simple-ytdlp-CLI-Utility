@@ -12,7 +12,9 @@ Tre modalità:
     -u, --url       scarica il brano, l'album o la playlist di un URL
 
 I download di -s e -u sono una tantum: non entrano nello stato della sync, che quindi non li
-elimina mai; solo le playlist hanno un .m3u8. Il resto di questo testo descrive la sync.
+elimina mai; solo le playlist hanno un .m3u8. Se un brano già scaricato così entra in una
+playlist sincronizzata, la sync riusa il file (stesso nome) invece di riscaricarlo, e
+continua a non eliminarlo. Il resto di questo testo descrive la sync.
 
 Sync: due organizzazioni (mode nella config):
 
@@ -276,6 +278,9 @@ class State:
     tracks: dict[str, str] = field(default_factory=dict)
     # playlistId -> {"file": .m3u8 relativo a music_dir, "dir": cartella in single_folder, "count": brani}
     playlists: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # file di tracks che erano già su disco (scaricati con -s/-u o messi a mano) e che la sync
+    # ha riusato invece di riscaricarli: non li ha scaricati lei, quindi non li elimina mai
+    external: set[str] = field(default_factory=set)
 
 
 def load_state(music_dir: Path) -> State:
@@ -283,7 +288,7 @@ def load_state(music_dir: Path) -> State:
     if not path.exists():
         return State()
     data = json.loads(path.read_text(encoding="utf-8"))
-    return State(dict(data.get("tracks", {})), dict(data.get("playlists", {})))
+    return State(dict(data.get("tracks", {})), dict(data.get("playlists", {})), set(data.get("external", [])))
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -296,7 +301,7 @@ def write_atomic(path: Path, text: str) -> None:
 
 
 def save_state(music_dir: Path, state: State) -> None:
-    data = {"version": 1, "tracks": state.tracks, "playlists": state.playlists}
+    data = {"version": 1, "tracks": state.tracks, "playlists": state.playlists, "external": sorted(state.external)}
     write_atomic(music_dir / STATE_FILE, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
 
 
@@ -800,6 +805,7 @@ def forget_missing_files(config: Config, state: State) -> None:
         if not (config.music_dir / rel).is_file():
             warn(f"Missing file, will be downloaded again if still wanted: {rel}")
             del state.tracks[key]
+    state.external &= set(state.tracks.values())
 
 
 def rename_folders(config: Config, state: State, fetched: list[FetchedPlaylist], dry_run: bool) -> None:
@@ -824,6 +830,8 @@ def rename_folders(config: Config, state: State, fetched: list[FetchedPlaylist],
         for key, rel in state.tracks.items():
             if key.startswith(key_prefix) and rel.startswith(prefix):
                 state.tracks[key] = f"{playlist.name}/{rel.removeprefix(prefix)}"
+        state.external = {f"{playlist.name}/{rel.removeprefix(prefix)}" if rel.startswith(prefix) else rel
+                          for rel in state.external}
         if entry.get("file", "").startswith(prefix):
             entry["file"] = f"{playlist.name}/{entry['file'].removeprefix(prefix)}"
         entry["dir"] = playlist.name
@@ -855,6 +863,17 @@ def copy_from_other_playlist(config: Config, state: State, video_id: str, playli
     return None
 
 
+def existing_file(config: Config, stem: Path) -> str | None:
+    """
+    File già presente in music_dir con questo percorso senza estensione, in un formato supportato
+    """
+    for suffix in TAGGERS:
+        rel = stem.with_name(f"{stem.name}{suffix}")
+        if (config.music_dir / rel).is_file():
+            return rel.as_posix()
+    return None
+
+
 def add_track(item: dict[str, Any], playlist: FetchedPlaylist, metadata: Metadata, config: Config, state: State,
               tmp: Path, owners: dict[str, str]) -> str:
     """
@@ -870,6 +889,12 @@ def add_track(item: dict[str, Any], playlist: FetchedPlaylist, metadata: Metadat
     stem = track_path(config, track, playlist, "")
     if existing := owners.get(stem.as_posix()):
         info(f"  already present as {existing}")
+        return existing
+    # già su disco ma non nello stato (scaricato con -s/-u): lo riusa senza riscaricarlo
+    if existing := existing_file(config, stem):
+        info(f"  already present as {existing} (not downloaded by the sync: it is never deleted)")
+        state.external.add(existing)
+        owners[stem.as_posix()] = existing
         return existing
     rel = save_track(track, stem, config, tmp)
     owners[rel.with_suffix("").as_posix()] = rel.as_posix()
@@ -987,13 +1012,18 @@ def write_playlists(config: Config, state: State, fetched: list[FetchedPlaylist]
 
 def delete_removed(config: Config, state: State, wanted: Wanted, dry_run: bool) -> int:
     """
-    Elimina i file che non servono più a nessuna playlist tracciata; ritorna quanti
+    Elimina i file che non servono più a nessuna playlist tracciata; ritorna quanti.
+    Quelli riusati da -s/-u (external) escono solo dallo stato: restano su disco
     """
     removed = 0
     for key in [k for k in state.tracks if k not in wanted]:
         rel = state.tracks.pop(key)
         if rel in state.tracks.values():
             continue  # stesso file usato da un'altra chiave ancora in playlist
+        if rel in state.external:
+            if not dry_run:
+                state.external.discard(rel)
+            continue
         info(f"{'Would remove' if dry_run else 'Removing'} {rel}")
         removed += 1
         if not dry_run:
@@ -1211,17 +1241,6 @@ def single_playlist(yt: ytmusicapi.YTMusic, config: Config, pid: str) -> Fetched
     if playlist.name.casefold() in synced:
         playlist.name = f"{playlist.name} ({pid})"
     return playlist
-
-
-def existing_file(config: Config, stem: Path) -> str | None:
-    """
-    File già presente in music_dir con questo percorso senza estensione, in un formato supportato
-    """
-    for suffix in TAGGERS:
-        rel = stem.with_name(f"{stem.name}{suffix}")
-        if (config.music_dir / rel).is_file():
-            return rel.as_posix()
-    return None
 
 
 def download_target(yt: ytmusicapi.YTMusic, config: Config, target: Target) -> int:

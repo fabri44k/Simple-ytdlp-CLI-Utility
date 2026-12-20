@@ -98,8 +98,9 @@ These downloads are **not tracked by the sync**: `-p` never deletes them. A file
 
 - a playlist listed in the config is refused: sync it with `-p`;
 - a track reused from a synced playlist is still deleted by `-p` when it leaves that playlist;
-- if a track downloaded with `-s`/`-u` later enters a synced playlist, the sync downloads its own
-  copy with a `[videoId]` suffix.
+- if a track downloaded with `-s`/`-u` later enters a synced playlist (for example a playlist
+  first downloaded with `-u`, then added to the config), the sync reuses the file instead of
+  downloading it again, and still never deletes it.
 
 ## Configuration
 
@@ -172,8 +173,9 @@ deletes the old files.
   still fail count as errors, and `-p` tries them again at the next sync. Ctrl-C during the wait
   stops the run without losing the tracks already downloaded.
 - **Removed tracks** are deleted permanently (no trash). With `delete_removed = false` they stay
-  on disk but leave the `.m3u8` files. Only files downloaded by the script are ever touched; if
-  a file with the same name already exists, the new one gets a `[videoId]` suffix.
+  on disk but leave the `.m3u8` files. Only files downloaded by the sync are ever deleted: a
+  file already in `music_dir` with the same name (from `-s`/`-u`, or put there by hand) is reused
+  instead of downloaded again, and is never deleted.
 - **Safety**: if any playlist cannot be read (network, expired login), nothing is deleted in that
   sync. A playlist that suddenly returns no tracks is treated as an error, since it is usually an
   expired login. Use `-n` before big changes.
@@ -211,8 +213,10 @@ album version are in your playlists, only one file is saved.
 | `.ytm_utility.lock` | lock of the running instance |
 | `.ytm_utility_tmp_*` | temporary download folder, removed at the end |
 
-Deleting the state file makes the script forget which files it owns: the next sync downloads
-everything again and the old files must be cleaned up by hand.
+Deleting the state file makes the script forget which files it owns: the next sync reuses the
+files whose names still match, but treats them as not its own and never deletes them; files
+that no longer match (renamed on YouTube Music, a different `mode`) are downloaded again and the
+old ones must be cleaned up by hand.
 
 ## Troubleshooting
 
