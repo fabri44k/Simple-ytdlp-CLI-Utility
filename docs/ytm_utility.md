@@ -116,6 +116,8 @@ folder, and `~` is expanded.
 | `lyrics` | `true` | embed lyrics when YouTube Music has them |
 | `prefer_song_version` | `true` | for a music video, download the linked album version |
 | `ytdlp_args` | `["--sleep-interval", "2", "--max-sleep-interval", "6"]` | extra yt-dlp arguments |
+| `retry_passes` | `2` | how many times failed tracks are retried at the end of the run; `0` = never |
+| `retry_delay` | `30` | seconds before the first retry, doubled before each next one |
 
 Each tracked playlist is a `[[playlists]]` section:
 
@@ -164,6 +166,11 @@ deletes the old files.
 
 - **Incremental**: each track is downloaded once; the state is saved after every track, so an
   interrupted sync keeps the work already done.
+- **Retries**: a track that fails does not stop the others. At the end of the run the failed
+  tracks are retried, up to `retry_passes` times, after `retry_delay` seconds and then twice as
+  long each time (30 s, then 60 s by default). This applies to `-p`, `-s` and `-u`. Tracks that
+  still fail count as errors, and `-p` tries them again at the next sync. Ctrl-C during the wait
+  stops the run without losing the tracks already downloaded.
 - **Removed tracks** are deleted permanently (no trash). With `delete_removed = false` they stay
   on disk but leave the `.m3u8` files. Only files downloaded by the script are ever touched; if
   a file with the same name already exists, the new one gets a `[videoId]` suffix.
@@ -214,6 +221,7 @@ everything again and the old files must be cleaned up by hand.
 | `Auth file ... not found` | no login: run `./ytm_utility.py --auth` if you need Liked or private playlists |
 | 401/403 errors on playlists, or "returned no tracks" | expired login: run `--auth` again |
 | downloads failing with yt-dlp errors | update yt-dlp |
+| sporadic `HTTP Error 403: Forbidden` on single tracks | YouTube rejected that stream URL; the retries usually fix it. If it happens often, update yt-dlp (nightly) and install a PO token provider plugin; run the failed command with `-v` instead of `-q` to see the details |
 | `HTTP Error 429` | too many requests: raise the intervals in `ytdlp_args` and retry later |
 | track with music video metadata | the album version does not exist or was not found with certainty |
 

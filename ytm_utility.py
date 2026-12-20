@@ -47,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.parse
 import urllib.request
@@ -54,7 +55,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 try:
     import ytmusicapi
@@ -90,6 +91,9 @@ WATCH_URL = "https://music.youtube.com/watch?v={}"
 # -x senza --audio-format: estrae l'audio così com'è (webm/opus -> .opus, m4a -> .m4a)
 YTDLP_DOWNLOAD_ARGS = ("-q", "--no-warnings", "--no-playlist", "-f", "bestaudio", "-x")
 DEFAULT_YTDLP_ARGS = ("--sleep-interval", "2", "--max-sleep-interval", "6")
+# brani falliti (spesso 403 sporadici): riprovati a fine giro, dopo retry_delay, retry_delay*2, ... secondi
+DEFAULT_RETRY_PASSES = 2
+DEFAULT_RETRY_DELAY = 30
 
 SONG_VIDEO_TYPE = "MUSIC_VIDEO_TYPE_ATV"  # brano dell'album (canale "- Topic"), non videoclip
 # parti del titolo che indicano il video e non il brano: "(Official Video)", "[4K]", "(Lyric Video)"...
@@ -172,6 +176,8 @@ class Config:
     lyrics: bool
     prefer_song_version: bool
     ytdlp_args: tuple[str, ...]
+    retry_passes: int   # giri di nuovi tentativi sui brani falliti, 0 = nessuno
+    retry_delay: float  # secondi prima del primo giro, raddoppiano a ogni giro
     playlists: tuple[PlaylistConfig, ...]
 
 
@@ -238,6 +244,12 @@ def parse_config(raw: dict[str, Any], need_playlists: bool = True) -> Config:
     mode = raw.get("mode", MODE_M3U8)
     if mode not in MODES:
         raise ValueError(f"Config: 'mode' must be one of {', '.join(MODES)}")
+    retry_passes = raw.get("retry_passes", DEFAULT_RETRY_PASSES)
+    if isinstance(retry_passes, bool) or not isinstance(retry_passes, int) or retry_passes < 0:
+        raise ValueError("Config: 'retry_passes' must be an integer >= 0")
+    retry_delay = raw.get("retry_delay", DEFAULT_RETRY_DELAY)
+    if isinstance(retry_delay, bool) or not isinstance(retry_delay, (int, float)) or retry_delay < 0:
+        raise ValueError("Config: 'retry_delay' must be a number of seconds >= 0")
     return Config(
         auth_file=auth_path(raw),
         music_dir=expand(raw["music_dir"]),
@@ -247,6 +259,8 @@ def parse_config(raw: dict[str, Any], need_playlists: bool = True) -> Config:
         lyrics=bool(raw.get("lyrics", True)),
         prefer_song_version=bool(raw.get("prefer_song_version", True)),
         ytdlp_args=tuple(str(a) for a in args),
+        retry_passes=retry_passes,
+        retry_delay=float(retry_delay),
         playlists=tuple(playlists),
     )
 
@@ -370,6 +384,37 @@ def download_audio(video_id: str, directory: Path, extra_args: Sequence[str]) ->
         found = ", ".join(f.name for f in directory.iterdir()) or "nothing"
         raise RuntimeError(f"no supported audio file downloaded (found: {found})")
     return files[0]
+
+
+T = TypeVar("T")
+
+
+def process_with_retries(todo: Sequence[T], label: Callable[[T], str], attempt: Callable[[T], None],
+                         config: Config) -> int:
+    """
+    Esegue attempt su ogni elemento; quelli falliti (spesso 403 sporadici di YouTube, che yt-dlp
+    non ritenta da solo) vengono riprovati a fine giro, fino a retry_passes volte, aspettando
+    retry_delay secondi prima del primo giro e il doppio a ogni giro successivo.
+    Un elemento che fallisce non ferma gli altri. Ritorna quanti falliscono ancora alla fine
+    """
+    pending = list(todo)
+    for attempt_pass in range(config.retry_passes + 1):
+        if attempt_pass:
+            delay = config.retry_delay * 2 ** (attempt_pass - 1)
+            warn(f"Retry {attempt_pass}/{config.retry_passes}: {len(pending)} failed, waiting {delay:g}s")
+            time.sleep(delay)
+        failed = []
+        for number, item in enumerate(pending, start=1):
+            info(f"[{number}/{len(pending)}] {label(item)}")
+            try:
+                attempt(item)
+            except Exception as e:
+                error(f"  failed: {short(e)}")
+                failed.append(item)
+        pending = failed
+        if not pending:
+            break
+    return len(pending)
 
 
 def fetch_cover(url: str, directory: Path) -> bytes | None:
@@ -864,24 +909,30 @@ def download_new(yt: ytmusicapi.YTMusic, config: Config, state: State, wanted: W
         info("No new tracks")
         return 0, 0
     info(f"{len(todo)} new tracks{' (dry run, nothing is downloaded)' if dry_run else ''}")
+
+    def label(entry: tuple[str, dict[str, Any], FetchedPlaylist]) -> str:
+        _, item, playlist = entry
+        folder = f" -> {playlist.name}" if config.mode == MODE_FOLDER else ""
+        return f"{', '.join(artist_names(item.get('artists')))} - {item.get('title')}{folder}"
+
+    if dry_run:
+        for number, entry in enumerate(todo, start=1):
+            info(f"[{number}/{len(todo)}] {label(entry)}")
+        return 0, 0
+
     metadata = Metadata(yt, config.lyrics, config.prefer_song_version)
     owners = {Path(rel).with_suffix("").as_posix(): rel for rel in state.tracks.values()}
-    added = errors = 0
+    added = 0
     with temp_dir(config.music_dir) as tmp:
-        for number, (key, item, playlist) in enumerate(todo, start=1):
-            folder = f" -> {playlist.name}" if config.mode == MODE_FOLDER else ""
-            info(f"[{number}/{len(todo)}] {', '.join(artist_names(item.get('artists')))} - {item.get('title')}{folder}")
-            if dry_run:
-                continue
-            try:
-                rel = add_track(item, playlist, metadata, config, state, tmp, owners)
-            except Exception as e:  # un brano che fallisce non ferma gli altri, si riprova alla prossima sync
-                error(f"  failed: {short(e)}")
-                errors += 1
-                continue
-            state.tracks[key] = rel
+        def attempt(entry: tuple[str, dict[str, Any], FetchedPlaylist]) -> None:
+            nonlocal added
+            key, item, playlist = entry
+            state.tracks[key] = add_track(item, playlist, metadata, config, state, tmp, owners)
             save_state(config.music_dir, state)
             added += 1
+
+        # quelli che falliscono anche dopo i nuovi tentativi si riprovano alla prossima sync
+        errors = process_with_retries(todo, label, attempt, config)
     return added, errors
 
 
@@ -1193,25 +1244,25 @@ def download_target(yt: ytmusicapi.YTMusic, config: Config, target: Target) -> i
                 items = playlist.tracks
 
         files: dict[str, str] = {}
-        added = present = errors = 0
+        added = present = 0
         with temp_dir(config.music_dir) as tmp:
-            for number, item in enumerate(items, start=1):
-                info(f"[{number}/{len(items)}] {', '.join(artist_names(item.get('artists')))} - {item.get('title')}")
-                try:
-                    track = metadata.track_info(item)
-                    if track.source_id != item["videoId"]:
-                        info(f"  using the album version {track.source_id}")
-                    stem = track_path(config, track, playlist, "") if playlist else library_path(track, "")
-                    if existing := existing_file(config, stem):
-                        info(f"  already present as {existing}")
-                        files[item["videoId"]] = existing
-                        present += 1
-                        continue
-                    files[item["videoId"]] = save_track(track, stem, config, tmp).as_posix()
-                    added += 1
-                except Exception as e:  # un brano che fallisce non ferma gli altri
-                    error(f"  failed: {short(e)}")
-                    errors += 1
+            def attempt(item: dict[str, Any]) -> None:
+                nonlocal added, present
+                track = metadata.track_info(item)
+                if track.source_id != item["videoId"]:
+                    info(f"  using the album version {track.source_id}")
+                stem = track_path(config, track, playlist, "") if playlist else library_path(track, "")
+                if existing := existing_file(config, stem):
+                    info(f"  already present as {existing}")
+                    files[item["videoId"]] = existing
+                    present += 1
+                    return
+                files[item["videoId"]] = save_track(track, stem, config, tmp).as_posix()
+                added += 1
+
+            errors = process_with_retries(
+                items, lambda item: f"{', '.join(artist_names(item.get('artists')))} - {item.get('title')}",
+                attempt, config)
 
         if playlist:
             rel_file = playlist_file(config, playlist)

@@ -37,6 +37,12 @@ prefer_song_version = true
 # Extra yt-dlp arguments, on top of ~/.config/yt-dlp/config
 ytdlp_args = ["--sleep-interval", "2", "--max-sleep-interval", "6"]
 
+# Failed tracks (often sporadic HTTP 403 errors) are retried at the end of the run:
+# up to retry_passes more times, waiting retry_delay seconds before the first retry
+# and twice as long before each next one (30 s, 60 s, ...). 0 = no retries
+retry_passes = 2
+retry_delay = 30
+
 # One [[playlists]] section per playlist to sync with -p (not needed by -s and -u)
 #   id       "LM" for Liked, otherwise the ID or URL (ytm_utility.py --list lists them)
 #   name     name of the .m3u8 file and of the folder in single_folder (default: the YouTube Music title)
