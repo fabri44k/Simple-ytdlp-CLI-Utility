@@ -875,30 +875,31 @@ def existing_file(config: Config, stem: Path) -> str | None:
 
 
 def add_track(item: dict[str, Any], playlist: FetchedPlaylist, metadata: Metadata, config: Config, state: State,
-              tmp: Path, owners: dict[str, str]) -> str:
+              tmp: Path, owners: dict[str, str]) -> tuple[str, bool]:
     """
-    Metadati, download, copertina e tag di un brano; ritorna il percorso relativo a music_dir.
+    Metadati, download, copertina e tag di un brano; ritorna (percorso relativo a music_dir,
+    True se è stato scaricato, False se il file c'era già).
     owners: percorso senza estensione -> percorso dei file già presenti (per non duplicarli)
     """
     if copied := copy_from_other_playlist(config, state, item["videoId"], playlist, owners):
-        return copied
+        return copied, False
     track = metadata.track_info(item)
     if track.source_id != item["videoId"]:
         info(f"  using the album version {track.source_id}")
     # lo stesso brano è già presente tramite un altro videoId (es. videoclip e versione album)
     stem = track_path(config, track, playlist, "")
     if existing := owners.get(stem.as_posix()):
-        info(f"  already present as {existing}")
-        return existing
+        info(f"  already on disk, reused: {existing}")
+        return existing, False
     # già su disco ma non nello stato (scaricato con -s/-u): lo riusa senza riscaricarlo
     if existing := existing_file(config, stem):
-        info(f"  already present as {existing} (not downloaded by the sync: it is never deleted)")
+        info(f"  already on disk (from -s/-u), reused: {existing}")
         state.external.add(existing)
         owners[stem.as_posix()] = existing
-        return existing
+        return existing, False
     rel = save_track(track, stem, config, tmp)
     owners[rel.with_suffix("").as_posix()] = rel.as_posix()
-    return rel.as_posix()
+    return rel.as_posix(), True
 
 
 def save_track(track: TrackInfo, stem: Path, config: Config, tmp: Path) -> Path:
@@ -924,16 +925,18 @@ def save_track(track: TrackInfo, stem: Path, config: Config, tmp: Path) -> Path:
 
 
 def download_new(yt: ytmusicapi.YTMusic, config: Config, state: State, wanted: Wanted,
-                 dry_run: bool) -> tuple[int, int]:
+                 dry_run: bool) -> tuple[int, int, int]:
     """
-    Scarica i brani non ancora presenti; ritorna (aggiunti, errori).
+    Aggiunge i brani non ancora nello stato: li scarica, o riusa il file se è già su disco;
+    ritorna (scaricati, riusati, errori).
     Lo stato si salva dopo ogni brano: un'interruzione non fa perdere il lavoro fatto
     """
     todo = [(key, item, playlist) for key, (item, playlist) in wanted.items() if key not in state.tracks]
     if not todo:
         info("No new tracks")
-        return 0, 0
-    info(f"{len(todo)} new tracks{' (dry run, nothing is downloaded)' if dry_run else ''}")
+        return 0, 0, 0
+    info(f"{len(todo)} tracks to add (downloaded, or reused if already on disk)"
+         f"{' (dry run, nothing is downloaded)' if dry_run else ''}")
 
     def label(entry: tuple[str, dict[str, Any], FetchedPlaylist]) -> str:
         _, item, playlist = entry
@@ -943,22 +946,25 @@ def download_new(yt: ytmusicapi.YTMusic, config: Config, state: State, wanted: W
     if dry_run:
         for number, entry in enumerate(todo, start=1):
             info(f"[{number}/{len(todo)}] {label(entry)}")
-        return 0, 0
+        return 0, 0, 0
 
     metadata = Metadata(yt, config.lyrics, config.prefer_song_version)
     owners = {Path(rel).with_suffix("").as_posix(): rel for rel in state.tracks.values()}
-    added = 0
+    downloaded = reused = 0
     with temp_dir(config.music_dir) as tmp:
         def attempt(entry: tuple[str, dict[str, Any], FetchedPlaylist]) -> None:
-            nonlocal added
+            nonlocal downloaded, reused
             key, item, playlist = entry
-            state.tracks[key] = add_track(item, playlist, metadata, config, state, tmp, owners)
+            state.tracks[key], is_new = add_track(item, playlist, metadata, config, state, tmp, owners)
             save_state(config.music_dir, state)
-            added += 1
+            if is_new:
+                downloaded += 1
+            else:
+                reused += 1
 
         # quelli che falliscono anche dopo i nuovi tentativi si riprovano alla prossima sync
         errors = process_with_retries(todo, label, attempt, config)
-    return added, errors
+    return downloaded, reused, errors
 
 
 def m3u8_text(playlist: FetchedPlaylist, files: dict[str, str], music_dir: Path, path: Path) -> str:
@@ -1047,7 +1053,7 @@ def sync(config: Config, dry_run: bool) -> int:
         forget_missing_files(config, state)
         if config.mode == MODE_FOLDER:
             rename_folders(config, state, fetched, dry_run)
-        added, errors = download_new(yt, config, state, wanted, dry_run)
+        downloaded, reused, errors = download_new(yt, config, state, wanted, dry_run)
         write_playlists(config, state, fetched, dry_run)
         removed = 0
         if failed:
@@ -1058,7 +1064,7 @@ def sync(config: Config, dry_run: bool) -> int:
             save_state(config.music_dir, state)
 
     color = GREEN if not (failed or errors) else RED
-    info(f"{color}Done: {added} added, {removed} removed, {errors} errors, "
+    info(f"{color}Done: {downloaded} downloaded, {reused} already on disk, {removed} removed, {errors} errors, "
          f"{len(failed)} playlists failed{' (dry run)' if dry_run else ''}{RESET}")
     return 1 if failed or errors else 0
 
