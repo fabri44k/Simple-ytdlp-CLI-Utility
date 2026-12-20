@@ -1339,8 +1339,16 @@ def create_auth(auth_file: Path) -> int:
     finally:
         os.umask(old_umask)
     auth_file.chmod(0o600)
-    playlists = open_ytmusic(auth_file).get_library_playlists(limit=1)
-    info(f"{GREEN}Saved {auth_file}, login works ({len(playlists)} playlist read){RESET}")
+    # con cookie non validi YouTube risponde come a un utente non loggato, senza errori:
+    # solo i dati dell'account dicono se il login c'è davvero (KeyError se mancano)
+    try:
+        account = open_ytmusic(auth_file).get_account_info()
+    except KeyError:
+        auth_file.unlink()
+        error("Login not valid: YouTube Music sees these headers as logged out. "
+              "Copy them again from a logged-in session")
+        return 1
+    info(f"{GREEN}Saved {auth_file}, logged in as {account.get('accountName')}{RESET}")
     return 0
 
 
