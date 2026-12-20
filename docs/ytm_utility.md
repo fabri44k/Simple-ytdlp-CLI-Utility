@@ -180,8 +180,8 @@ deletes the old files.
   sync. A playlist that suddenly returns no tracks is treated as an error, since it is usually an
   expired login. Use `-n` before big changes.
 - **Files deleted by hand** are downloaded again; remove the track from the playlist instead.
-- **Playlists removed from the config** lose their `.m3u8` and, with `delete_removed`, the tracks
-  not used by other playlists.
+- **Playlists removed from the config** are no longer synced, but nothing is deleted: their
+  `.m3u8` and tracks stay on disk, like files downloaded with `-u`.
 - **Unavailable tracks** are skipped and reported in the playlist summary.
 - **One instance at a time**: a lock prevents two syncs on the same `music_dir`.
 

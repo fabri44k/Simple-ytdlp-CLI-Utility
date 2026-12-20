@@ -985,7 +985,7 @@ def m3u8_text(playlist: FetchedPlaylist, files: dict[str, str], music_dir: Path,
 def write_playlists(config: Config, state: State, fetched: list[FetchedPlaylist], dry_run: bool) -> None:
     """
     Un .m3u8 per playlist con percorsi relativi, nell'ordine di YouTube Music.
-    Toglie i .m3u8 spostati/rinominati o di playlist non più nella config
+    Toglie i .m3u8 spostati/rinominati; quelli di playlist non più nella config restano
     """
     for playlist in fetched:
         pid = playlist.config.id
@@ -1008,12 +1008,24 @@ def write_playlists(config: Config, state: State, fetched: list[FetchedPlaylist]
 
     configured = {p.id for p in config.playlists}
     for pid in [pid for pid in state.playlists if pid not in configured]:
-        old = state.playlists[pid].get("file")
-        info(f"{'Would remove' if dry_run else 'Removing'} playlist file {old} (no longer in the config)")
-        if not dry_run:
-            if old:
-                remove_file(config, old)
-            del state.playlists[pid]
+        detach_playlist(config, state, pid, dry_run)
+
+
+def detach_playlist(config: Config, state: State, pid: str, dry_run: bool) -> None:
+    """
+    Playlist tolta dalla config: smette di essere sincronizzata ma resta su disco, .m3u8 e brani.
+    I suoi brani diventano external (come quelli di -u), così delete_removed non li elimina.
+    Lo stato si modifica anche in dry run (non viene salvato) perché delete_removed lo veda
+    """
+    rel_file = state.playlists.pop(pid).get("file")
+    info(f"{'Would stop' if dry_run else 'Stopped'} syncing {rel_file or pid} (no longer in the config): "
+         f"its files stay on disk")
+    kept = {rel for key, rel in state.tracks.items() if key.startswith(f"{pid}/")}  # single_folder
+    if rel_file and (path := config.music_dir / rel_file).is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line and not line.startswith("#"):
+                kept.add(Path(os.path.relpath(path.parent / line, config.music_dir)).as_posix())
+    state.external |= kept & set(state.tracks.values())
 
 
 def delete_removed(config: Config, state: State, wanted: Wanted, dry_run: bool) -> int:
