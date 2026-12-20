@@ -128,11 +128,11 @@ UNKNOWN_ALBUM = "Unknown Album"
 AUTH_HELP = """\
 1. Open https://music.youtube.com in Firefox or Chrome, logged in with your account
 2. Open the developer tools (F12) > Network tab, type "browse" in the filter
-3. Click "Library" on the page: a POST request to "browse" appears
+3. Click "Library" on the page: POST requests to "browse" appear (any of them works)
 4. Copy its request headers
    Firefox: right click > Copy Value > Copy Request Headers
    Chrome:  click it > Headers > Request Headers, select everything and copy
-5. Paste them below
+5. Paste them below and press Enter on an empty line
 The file grants access to your Google account: keep it private (it is saved with mode 600).
 It stays valid until you log out of that browser session."""
 
@@ -1303,15 +1303,39 @@ def download_target(yt: ytmusicapi.YTMusic, config: Config, target: Target) -> i
 
 # ---------------------------------------------------------------- altri comandi
 
+def read_pasted_headers() -> str:
+    """
+    Legge gli header incollati fino alla prima riga vuota dopo il testo (o EOF):
+    gli header copiati dal browser non contengono righe vuote, quindi basta Invio
+    """
+    print(f"{GREEN}Paste the request headers, then press Enter on an empty line:{RESET}")
+    lines: list[str] = []
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        if not line.strip():
+            if lines:
+                break
+            continue  # righe vuote prima dell'incolla: ignorate
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def create_auth(auth_file: Path) -> int:
     """
     Crea il file di header dal browser (permessi 600) e verifica che il login funzioni
     """
     print(AUTH_HELP)
+    headers_raw = read_pasted_headers()
+    if not headers_raw:
+        error("No headers pasted")
+        return 1
     auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     old_umask = os.umask(0o077)  # il file nasce già leggibile solo dal proprietario
     try:
-        ytmusicapi.setup(filepath=str(auth_file))
+        ytmusicapi.setup(filepath=str(auth_file), headers_raw=headers_raw)
     finally:
         os.umask(old_umask)
     auth_file.chmod(0o600)
