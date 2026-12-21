@@ -228,6 +228,8 @@ old ones must be cleaned up by hand.
 | sporadic `HTTP Error 403: Forbidden` on single tracks | YouTube rejected that stream URL; the retries usually fix it. If it happens often, update yt-dlp (nightly) and install a PO token provider plugin; run the failed command with `-v` instead of `-q` to see the details |
 | `HTTP Error 429` | too many requests: raise the intervals in `ytdlp_args` and retry later |
 | track with music video metadata | the album version does not exist or was not found with certainty |
+| the sync reports fewer tracks than YouTube or YouTube Music show | the count in the YouTube and YouTube Music interfaces also includes tracks that are no longer available (deleted videos, for example), which YouTube never returns in the list, so it is not a reliable reference. The Liked playlist on YouTube also includes non-music videos, which YouTube Music does not show. Compare the actual entries instead: the `.m3u8` has one per track. If both a music video and its album version are liked, they share one file but have two entries |
+| new tracks missing from a playlist in Jellyfin (or another media server), though they are in the `.m3u8` | the server has not re-read the `.m3u8`: scan the library, then refresh the playlist's metadata (in Jellyfin: *Refresh metadata* → *Replace all metadata*) |
 
 yt-dlp also reads `~/.config/yt-dlp/config`, so any option set there (e.g. for the PO token)
 applies to this script as well.
